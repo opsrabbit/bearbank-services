@@ -33,7 +33,7 @@ from opentelemetry import trace
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from pydantic import BaseModel
 
-from bearbank import faults
+from bearbank import faults, signals
 from bearbank.handlers import load_handler, run_handler
 from bearbank.topology import ServiceSpec, downstream_url, get_service
 
@@ -134,8 +134,17 @@ async def lifespan(app: FastAPI):
     await _load_config()
     task = asyncio.create_task(_config_reload_loop())
     print(f"{SERVICE_NAME} up — downstreams={list(SPEC.downstreams)} config={_config_source}")
-    yield
-    task.cancel()
+    try:
+        app.state.signals = signals.start(SPEC)
+    except Exception:
+        print("Supplemental work signals unavailable")
+        app.state.signals = None
+    try:
+        yield
+    finally:
+        task.cancel()
+        if app.state.signals:
+            await asyncio.to_thread(app.state.signals.close)
 
 
 app = FastAPI(title=f"BearBank — {SERVICE_NAME}", lifespan=lifespan)
@@ -209,6 +218,25 @@ async def call_downstream(name: str, payload: WorkRequest) -> dict[str, Any]:
 
 @app.post("/work")
 async def work(request: WorkRequest) -> dict[str, Any]:
+    telemetry = getattr(app.state, "signals", None)
+    if telemetry is None:
+        return await _work(request)
+    started = time.perf_counter()
+    failed = True
+    try:
+        result = await _work(request)
+        failed = False
+        return result
+    finally:
+        elapsed = time.perf_counter() - started
+        try:
+            telemetry.record(elapsed, failed, elapsed * 1000 >= SPEC.latency_threshold_ms)
+        except Exception:
+            # Supplemental observation must never change a business response.
+            print("Supplemental work observation failed")
+
+
+async def _work(request: WorkRequest) -> dict[str, Any]:
     """The estate's single unit of work.
 
     Applies whatever faults the current config activates, touches its datastore,
